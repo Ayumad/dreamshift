@@ -264,7 +264,7 @@ export function MessengerPage({ id, onChanged, flash, inboxOn }: { id: ChannelId
               return s;
             }
             // The code is only in the answer to the link request: keep showing it while it is valid.
-            return old?.code && s.linkPending !== false && (old.until ?? 0) > Date.now() ? { ...s, code: old.code, link: old.link, until: old.until } : s;
+            return old?.code && s.linkPending !== false && (s.until == null || s.until === old.until) && (old.until ?? 0) > Date.now() ? { ...s, code: old.code, link: old.link, until: old.until } : s;
           });
         })
         .catch((e) => live.current && seq === reqSeq.current && setError((e as Error).message))

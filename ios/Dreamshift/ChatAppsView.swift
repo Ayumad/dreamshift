@@ -30,8 +30,8 @@ struct WhatsAppStatus: Decodable, Equatable {
     var code: String?
     var error: String?
 }
-/// GET /api/channels/<id>: a messenger's state; `bot` the account Dreamshift writes as, `code`/`link`/`until` only right
-/// after a link request.
+/// GET /api/channels/<id>: a messenger's state. Only a link request returns the code. iMessage also returns its
+/// expiry on a poll so the app can tell when another device replaced it.
 struct ChannelStatus: Decodable, Equatable {
     var available: Bool
     var reason: String?
@@ -769,7 +769,7 @@ struct MessengerView: View {
                 if s.allow.count > old.allow.count {
                     store.show(tr("{name} linked.", ["name": name]), undo: nil, reopen: nil)
                     st = s
-                } else if s.linkPending != false, (old.until ?? 0) / 1000 > Date().timeIntervalSince1970 {
+                } else if s.linkPending != false, s.until == nil || s.until == old.until, (old.until ?? 0) / 1000 > Date().timeIntervalSince1970 {
                     var keep = s
                     keep.code = old.code
                     keep.link = old.link

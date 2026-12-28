@@ -690,7 +690,7 @@ internal fun MessengerPage(call: SettingsCall, id: String, offline: Boolean, ope
             st = when {
                 old?.code != null && s.allow.size > old.allow.size -> { onChanged(); note = Note(true, tr("{name} linked.", "name" to name)); s }
                 // The code is only in the answer to Link: keep it while it is valid.
-                old?.code != null && s.linkPending != false && (old.until ?: 0.0) > System.currentTimeMillis() -> s.copy(code = old.code, link = old.link, until = old.until)
+                old?.code != null && s.linkPending != false && (s.until == null || s.until == old.until) && (old.until ?: 0.0) > System.currentTimeMillis() -> s.copy(code = old.code, link = old.link, until = old.until)
                 else -> s
             }
         }.onFailure { note = failed(it) }

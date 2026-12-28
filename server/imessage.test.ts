@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -10,7 +11,7 @@ import { LOCAL_CTX } from './ctx.ts';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'td-imessage-'));
 process.env.TASKDESK_DATA = path.join(root, 'data');
-const { createIMessage, IMESSAGE_SEND_MAX } = await import('./imessage.ts');
+const { createIMessage, IMESSAGE_SEND_MAX, openMessages, runMessages } = await import('./imessage.ts');
 const { channelDir, chatSummary } = await import('./channels.ts');
 const { addChannelApi, register } = await import('./routes/channels.ts');
 const { Router } = await import('./routes/router.ts');
@@ -66,7 +67,7 @@ function fixture(o: Partial<Options> = {}) {
     async open() {
       state.opens++;
       if (state.openError) throw Object.assign(new Error(state.openError), { code: state.openError });
-      return new DatabaseSync(file, { readOnly: true });
+      return openMessages(file);
     },
     async command(command) {
       sent.push(command);
@@ -81,8 +82,18 @@ function fixture(o: Partial<Options> = {}) {
     localFile: (_person, name) => name.endsWith('/allowed.png') ? Buffer.from('outbound image') : null,
     ...o,
   };
-  return { ...createIMessage(options), add, state, options, sent, received, attachments, dir, assetContents };
+  return { ...createIMessage(options), add, state, options, sent, received, attachments, dir, file, assetContents };
 }
+
+test('osascript checks the installed Messages app without prompting or sending', { skip: process.platform !== 'darwin' }, async () => {
+  const running = execFileSync('/usr/bin/osascript', ['-l', 'JavaScript', '-e', `
+    ObjC.import('AppKit');
+    var id = $.NSBundle.bundleWithPath('/System/Applications/Messages.app').bundleIdentifier;
+    $.NSRunningApplication.runningApplicationsWithBundleIdentifier(id).count;
+  `], { encoding: 'utf8' });
+  const code = await runMessages({ prompt: false });
+  assert.ok([0, -1743, -1744].includes(code) || (Number(running) === 0 && code === -600), `Apple event status ${code}`);
+});
 
 test('status is passive and an explicit setup checks disk access before requesting Automation', async () => {
   const f = fixture();
@@ -113,6 +124,25 @@ test('status is passive and an explicit setup checks disk access before requesti
   assert.deepEqual(f.sent.at(-1), { prompt: false });
   assert.equal(restarted.api.status(null).enabled, true);
   assert.equal(restarted.api.status(null).state, 'error');
+});
+
+test('concurrent setup shares one prompt and a failed process launch on restart leaves a visible error', async () => {
+  const f = fixture();
+  const results = await Promise.all([f.api.setup(null), f.api.setup(null)]);
+  assert.deepEqual(results.map((s) => s.state), ['connected', 'connected']);
+  assert.deepEqual(f.sent, [{ prompt: true }]);
+  const restarted = createIMessage({ ...f.options, command: async () => { throw new Error('spawn failed'); } });
+  await restarted.start();
+  assert.equal(restarted.api.status(null).state, 'error');
+});
+
+test('a server that becomes shared during setup cannot ask for Automation', async () => {
+  let shared = false;
+  const f = fixture({ shared: () => shared });
+  const setup = f.api.setup(null);
+  shared = true;
+  assert.equal((await setup).available, false);
+  assert.deepEqual(f.sent, []);
 });
 
 test('Linux keeps a settings status and row; disabled and shared servers do not open Messages', async (t) => {
@@ -181,6 +211,40 @@ test('a fresh direct link code allows only its sender, is consumed once, and nev
   await assert.rejects(f.channel.send(null, { parts: ['after removal'], media: [] }));
 });
 
+test('an allowlist edit or a permission failure retires the pending code', async () => {
+  const f = fixture();
+  await f.api.setup(null);
+  const { code } = f.api.link(null);
+  assert.equal(f.api.status(null).linkPending, true);
+  assert.equal(f.api.status('other').available, false);
+  assert.equal(f.api.status('other').linkPending, false);
+  assert.equal(f.api.allow(null, [ADA]).linkPending, false);
+  f.add({ sender: 2, text: code });
+  await f.poll();
+  assert.deepEqual(f.api.status(null).allow, [ADA]);
+  f.api.link(null);
+  f.state.openError = 'EPERM';
+  await f.poll();
+  assert.equal(f.api.status(null).linkPending, false);
+});
+
+test('a second device can replace a pending link without exposing its code in status', async (t) => {
+  const f = fixture();
+  await f.api.setup(null);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const old = f.api.link(null);
+  now += 1000;
+  const next = f.api.link(null);
+  const state = f.api.status(null);
+  assert.equal('code' in state, false);
+  assert.notEqual(state.until, old.until);
+  assert.equal(state.until, next.until);
+  f.add({ text: old.code });
+  await f.poll();
+  assert.deepEqual(f.api.status(null).allow, []);
+});
+
 test('polling maps only allowed incoming direct iMessages and remembers GUIDs across restart', async () => {
   const f = fixture();
   await f.api.setup(null);
@@ -201,6 +265,46 @@ test('polling maps only allowed incoming direct iMessages and remembers GUIDs ac
   f.add({ guid: 'first', text: 'duplicate after restart' });
   await restarted.poll();
   assert.equal(f.received.length, 2);
+});
+
+test('a read-only reader sees committed WAL rows and requires setup after the database shrinks across restart', async (t) => {
+  const f = fixture();
+  const writer = new DatabaseSync(f.file);
+  t.after(() => writer.close());
+  writer.exec('PRAGMA journal_mode=WAL; BEGIN; SELECT * FROM message');
+  await f.api.setup(null);
+  f.api.allow(null, [ADA]);
+  f.add();
+  assert.ok(fs.statSync(f.file + '-wal').size > 0);
+  const reader = await f.options.open();
+  try { assert.throws(() => reader.exec('DELETE FROM message'), /readonly/); }
+  finally { reader.close(); }
+  await f.poll();
+  assert.equal(f.received.length, 1);
+  writer.exec('COMMIT; DELETE FROM message');
+  const restarted = createIMessage(f.options);
+  await restarted.start();
+  assert.equal(restarted.api.status(null).state, 'error');
+  assert.equal(restarted.channel.live(null), false);
+  assert.equal((await restarted.api.setup(null)).state, 'connected');
+  assert.equal(restarted.channel.live(null), false);
+});
+
+test('a missing attachment row and a redirected Attachments folder are reported as lost', async () => {
+  const f = fixture();
+  await f.api.setup(null);
+  f.api.allow(null, [ADA]);
+  f.add({ files: ['missing'] });
+  const db = new DatabaseSync(f.file);
+  db.exec('DELETE FROM attachment');
+  db.close();
+  await f.poll();
+  fs.rmdirSync(f.attachments);
+  fs.symlinkSync(f.dir, f.attachments, 'dir');
+  fs.writeFileSync(path.join(f.dir, 'other.jpg'), 'private');
+  f.add({ files: [path.join(f.attachments, 'other.jpg')] });
+  await f.poll();
+  assert.deepEqual(f.received.map((m) => [m.files, m.lostFile]), [[[], true], [[], true]]);
 });
 
 test('only permitted attachments are copied; sends use staged media and the incoming direct chat', async () => {
@@ -247,4 +351,35 @@ test('the outbound cap covers whole batches, persists across restart, and is per
   await restarted.poll();
   await restarted.channel.send(null, { parts: ['different conversation'], media: [] });
   assert.deepEqual(f.sent.at(-1), { chat: `iMessage;-;${BO}`, text: 'different conversation' });
+});
+
+test('revoking access during a batch stops the remaining parts and fails the send', async () => {
+  const f = fixture();
+  await f.api.setup(null);
+  f.api.allow(null, [ADA]);
+  f.add();
+  await f.poll();
+  const batch = f.channel.send(null, { parts: ['one', 'two'], media: [] });
+  f.api.allow(null, []);
+  await assert.rejects(batch);
+  assert.deepEqual(f.sent.slice(1), [{ chat: `iMessage;-;${ADA}`, text: 'one' }]);
+});
+
+test('the rolling limit reserves concurrent parts and counts each at its own send time', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const f = fixture();
+  await f.api.setup(null);
+  f.api.allow(null, [ADA]);
+  f.add();
+  await f.poll();
+  const batch = { parts: Array(IMESSAGE_SEND_MAX).fill('part'), media: [] };
+  const sending = f.channel.send(null, batch);
+  const concurrent = f.channel.send(null, { parts: ['extra'], media: [] });
+  now += 1000;
+  await assert.rejects(concurrent, /send limit/);
+  await sending;
+  now += 10 * 60_000 - 500; // Only the first part has left the window.
+  await assert.rejects(f.channel.send(null, batch), /send limit/);
+  await f.channel.send(null, { parts: ['one'], media: ['/refused.png'] });
 });

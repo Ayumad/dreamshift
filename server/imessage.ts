@@ -65,7 +65,9 @@ function run() {
   var input = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
   var req = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(input, $.NSUTF8StringEncoding)));
   var d = $.NSAppleEventDescriptor;
-  var target = d.descriptorWithBundleIdentifier('com.apple.iChat');
+  var app = $.NSBundle.bundleWithPath('/System/Applications/Messages.app');
+  if (app.isNil()) return -600;
+  var target = d.descriptorWithBundleIdentifier(app.bundleIdentifier);
   function permission(prompt) { return $.AEDeterminePermissionToAutomateTarget(target.aeDesc, four('icht'), four('send'), prompt); }
   var status = permission(req.prompt === true);
   if (status !== 0 || !req.chat) return status;
@@ -87,7 +89,7 @@ function run() {
 }
 `;
 
-function runMessages(request: Request): Promise<number> {
+export function runMessages(request: Request): Promise<number> {
   const prompt = 'prompt' in request && request.prompt;
   return new Promise((resolve) => {
     const child = execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', JXA], { timeout: prompt ? 40_000 : 15_000 }, (error, stdout) => {
@@ -101,9 +103,8 @@ function runMessages(request: Request): Promise<number> {
 
 const messagesDir = path.join(os.homedir(), 'Library', 'Messages');
 
-async function openMessages(): Promise<DatabaseSync> {
+export async function openMessages(file = path.join(messagesDir, 'chat.db')): Promise<DatabaseSync> {
   const { DatabaseSync } = await import('node:sqlite');
-  const file = path.join(messagesDir, 'chat.db');
   fs.accessSync(file, fs.constants.R_OK); // Keep the macOS permission error before SQLite can mask it as CANTOPEN.
   return new DatabaseSync(file, { readOnly: true });
 }
@@ -164,7 +165,7 @@ function messages(db: DatabaseSync, cursor: number, end: number, allow: string[]
 
 function loadFiles(db: DatabaseSync, row: number, root: string, person: string | null): Pick<InMsg, 'files' | 'lostFile'> {
   const attachments = db.prepare(`
-    SELECT a.filename FROM message_attachment_join j JOIN attachment a ON a.ROWID = j.attachment_id
+    SELECT a.filename FROM message_attachment_join j LEFT JOIN attachment a ON a.ROWID = j.attachment_id
     WHERE j.message_id = ? ORDER BY a.ROWID LIMIT ?
   `).all(row, FILES_MAX + 1);
   if (!attachments.length) return {};
@@ -174,7 +175,9 @@ function loadFiles(db: DatabaseSync, row: number, root: string, person: string |
     const file = filename.startsWith('~/') ? path.join(os.homedir(), filename.slice(2)) : filename;
     if (!path.isAbsolute(file)) continue;
     try {
-      const bytes = readSafe(file, { roots: [fs.realpathSync(root)], maxBytes: MEDIA_MAX });
+      // Resolve the parent only. A symlink in place of Attachments cannot authorize its destination.
+      const allowed = path.join(fs.realpathSync(path.dirname(root)), path.basename(root));
+      const bytes = readSafe(file, { roots: [allowed], maxBytes: MEDIA_MAX });
       if (bytes && bytes.length <= MEDIA_MAX) files.push(saveFile(bytes, path.basename(file), ID, person));
     } catch {
       // The attachment may be awaiting download or have been removed in Messages.
@@ -195,25 +198,29 @@ export function createIMessage(d: Dependencies) {
   let ready = false;
   let generation = 0;
   let polling = false;
-  let starting = false;
+  let starting: Promise<void> | undefined;
   let linkSince = 0;
   let linkUntil = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
   const late = new Set<string>();
+  const pending = new Set<{ sender: string; remaining: number }>();
 
-  const unavailableReason = () => d.platform !== 'darwin' ? MAC_ONLY : d.disabled() ? OFF : d.shared() ? SINGLE_USER : undefined;
+  const unavailableReason = (person: string | null = null) => d.platform !== 'darwin' ? MAC_ONLY : d.disabled() ? OFF : d.shared() || person !== null ? SINGLE_USER : undefined;
   const available = () => !unavailableReason();
   const linked = (person: string | null) => available() && person === null && files.read(person).allow.length > 0;
   const live = (person: string | null) => available() && person === null && ready && !!files.read(person).reply;
   const status = (person: string | null) => {
-    const reason = unavailableReason();
-    const cfg = reason || person !== null ? empty() : files.read(person);
+    const reason = unavailableReason(person);
+    const cfg = reason ? empty() : files.read(person);
     const state = reason ? 'off' : issue ? 'error' : ready ? 'connected' : cfg.enabled ? 'connecting' : 'off';
-    return { available: !reason, reason, state, bot: null, enabled: cfg.enabled, allow: cfg.allow, linked: cfg.allow.length > 0, linkPending: !reason && linkUntil > Date.now(), error: reason ? undefined : issue };
+    const linkPending = !reason && linkUntil > Date.now();
+    // A different device can replace the pending code. Return its expiry, never the code itself.
+    return { available: !reason, reason, state, bot: null, enabled: cfg.enabled, allow: cfg.allow, linked: cfg.allow.length > 0, linkPending, until: linkPending ? linkUntil : undefined, error: reason ? undefined : issue };
   };
 
   function check(person: string | null) {
-    if (person !== null || !available()) throw new Error(unavailableReason() ?? SINGLE_USER);
+    const reason = unavailableReason(person);
+    if (reason) throw new Error(reason);
   }
 
   async function send(person: string | null, msg: OutMsg, only?: Target) {
@@ -221,32 +228,39 @@ export function createIMessage(d: Dependencies) {
     const cfg = files.read(person);
     const sending = generation;
     const target = only ?? cfg.reply;
-    if (!ready || !target || !cfg.allow.includes(target.sender)) throw new Error(ownWords(person, 'iMessage needs an incoming message from an allowed conversation before it can reply.'));
-    const parts = msg.parts.filter((text) => text.trim());
-    const count = parts.length + msg.media.length;
-    if (!count) return;
-    const sent = (cfg.sent[target.sender] ?? []).filter((at) => at > Date.now() - SEND_WINDOW);
-    if (sent.length + count > IMESSAGE_SEND_MAX) throw new Error(ownWords(person, 'iMessage has reached its send limit for this conversation. Try again in 10 minutes.'));
+    const noTarget = () => new Error(ownWords(person, 'iMessage needs an incoming message from an allowed conversation before it can reply.'));
+    if (!ready || !target || !cfg.allow.includes(target.sender)) throw noTarget();
+    const { sender } = target;
+    const limit = () => new Error(ownWords(person, 'iMessage has reached its send limit for this conversation. Try again in 10 minutes.'));
+    let room = IMESSAGE_SEND_MAX - (cfg.sent[sender] ?? []).filter((at) => at > Date.now() - SEND_WINDOW).length;
+    for (const batch of pending) if (batch.sender === sender) room -= batch.remaining;
+    const out: ({ text: string } | { file: string })[] = msg.parts.filter((text) => text.trim()).map((text) => ({ text }));
+    if (out.length > room) throw limit();
 
+    const batch = { sender, remaining: 0 };
     const dir = msg.media.length ? fs.mkdtempSync(path.join(os.tmpdir(), 'dreamshift-imessage-')) : undefined;
     try {
-      const media = msg.media.flatMap((f, i) => {
-        if (!MEDIA_TYPES.includes(path.extname(f).toLowerCase())) return [];
+      for (const [i, f] of msg.media.entries()) {
+        if (!MEDIA_TYPES.includes(path.extname(f).toLowerCase())) continue;
         const bytes = d.localFile(person, f, MEDIA_MAX);
-        if (!bytes || bytes.length > MEDIA_MAX) return [];
+        if (!bytes || bytes.length > MEDIA_MAX) continue;
+        if (out.length >= room) throw limit();
         const file = path.join(dir!, `${i}-${path.basename(f)}`);
         fs.writeFileSync(file, bytes, { mode: 0o600 });
-        return [file];
-      });
-      const out = [...parts.map((text) => ({ text })), ...media.map((file) => ({ file }))];
-      // Reserve the batch before the first Apple event. A timeout can mean Messages accepted the send.
-      if (!out.length) return;
-      const cutoff = Date.now() - SEND_WINDOW;
-      const recent = Object.fromEntries(Object.entries(cfg.sent).filter(([, times]) => times.some((at) => at > cutoff)));
-      files.write(person, { sent: { ...recent, [target.sender]: [...sent, ...out.map(() => Date.now())] } });
+        out.push({ file });
+      }
+      // Reserve the whole batch, but start each part's ten minutes just before its Apple event.
+      // Persist even a timed-out attempt: Messages may have accepted it.
+      batch.remaining = out.length;
+      pending.add(batch);
       for (const body of out) {
         const current = files.read(person);
-        if (!ready || !available() || sending !== generation || !current.allow.includes(target.sender) || (!only && current.reply?.chat !== target.chat)) return;
+        if (!ready || !available() || sending !== generation || !current.allow.includes(sender) || (!only && current.reply?.chat !== target.chat)) throw noTarget();
+        const now = Date.now();
+        const recent = Object.fromEntries(Object.entries(current.sent).filter(([, times]) => times.some((at) => at > now - SEND_WINDOW)));
+        recent[sender] = [...(recent[sender] ?? []).filter((at) => at > now - SEND_WINDOW), now];
+        files.write(person, { sent: recent });
+        batch.remaining--;
         const code = await d.command({ chat: target.chat, ...body });
         if (code !== 0) {
           if (sending === generation && [-1743, -1744, -600].includes(code)) pause(automationProblem(code));
@@ -254,14 +268,22 @@ export function createIMessage(d: Dependencies) {
         }
       }
     } finally {
+      pending.delete(batch);
       if (dir) fs.rmSync(dir, { recursive: true, force: true });
     }
+  }
+
+  function cancelLink() {
+    linkUntil = 0;
+    dropCodes(null, ID);
   }
 
   function pause(error?: string) {
     generation++;
     ready = false;
     issue = error;
+    pending.clear();
+    cancelLink();
     if (timer) clearInterval(timer);
     timer = undefined;
   }
@@ -340,30 +362,36 @@ export function createIMessage(d: Dependencies) {
     timer.unref();
   }
 
-  async function connect(prompt: boolean) {
-    if (starting) return;
-    starting = true;
+  function connect(prompt: boolean) {
+    return starting ??= checkMessages(prompt).finally(() => { starting = undefined; });
+  }
+
+  async function checkMessages(prompt: boolean) {
+    let baseline: number;
     try {
-      let baseline: number;
+      const db = await d.open();
       try {
-        const db = await d.open();
-        try {
-          baseline = lastRow(db);
-          messages(db, baseline, baseline, [], true); // Verify the schema before asking for Automation.
-        } finally { db.close(); }
-      } catch (e) {
-        pause(diskProblem(e));
-        return;
-      }
-      const code = await d.command({ prompt });
-      if (code !== 0) {
-        pause(automationProblem(code));
-        return;
-      }
-      const cfg = files.read(null);
-      if (!cfg.enabled || baseline < cfg.cursor) files.write(null, { enabled: true, cursor: baseline, reply: null });
-      resume();
-    } finally { starting = false; }
+        baseline = lastRow(db);
+        messages(db, baseline, baseline, [], true); // Verify the schema before asking for Automation.
+      } finally { db.close(); }
+    } catch (e) {
+      pause(diskProblem(e));
+      return;
+    }
+    if (!available()) return;
+    const cfg = files.read(null);
+    if (!prompt && baseline < cfg.cursor) {
+      pause(DATABASE); // A restart must not bypass the explicit new baseline required by poll().
+      return;
+    }
+    const code = await d.command({ prompt }).catch(() => -1);
+    if (!available()) return;
+    if (code !== 0) {
+      pause(automationProblem(code));
+      return;
+    }
+    if (!cfg.enabled || baseline < cfg.cursor) files.write(null, { enabled: true, cursor: baseline, reply: null });
+    resume();
   }
 
   const api = {
@@ -392,6 +420,7 @@ export function createIMessage(d: Dependencies) {
       const list = allow as string[];
       const added = Object.fromEntries(list.map((id) => [id, cfg.allow.includes(id) ? (cfg.added[id] ?? 0) : Date.now()]));
       files.write(person, { allow: list, added, reply: cfg.reply && list.includes(cfg.reply.sender) ? cfg.reply : null });
+      cancelLink(); // Settings drops the displayed code when saving who may write.
       return status(person);
     },
     unlink(person: string | null) {
@@ -400,8 +429,6 @@ export function createIMessage(d: Dependencies) {
       pause();
       files.write(person, empty());
       late.clear();
-      linkUntil = 0;
-      dropCodes(person, ID);
       return status(person);
     },
   };
