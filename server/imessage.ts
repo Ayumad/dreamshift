@@ -14,6 +14,7 @@ const ID = 'imessage';
 const APPLE_EPOCH = 978307200000;
 const PAGE = 50;
 const MAX_ALLOWED = 50;
+const CLOCK_SKEW = 5000;
 const SEEN = 2000;
 const MEDIA_MAX = 20_000_000;
 const FILES_MAX = 10;
@@ -33,19 +34,20 @@ type Config = {
   enabled: boolean;
   allow: string[];
   added: Record<string, number>;
+  afterRow: Record<string, number>;
   cursor: number;
   seen: string[];
   reply: Target | null;
   sent: Record<string, number[]>;
 };
-const empty = (): Config => ({ enabled: false, allow: [], added: {}, cursor: 0, seen: [], reply: null, sent: {} });
+const empty = (): Config => ({ enabled: false, allow: [], added: {}, afterRow: {}, cursor: 0, seen: [], reply: null, sent: {} });
 
 type Request = { prompt: boolean } | { chat: string; text: string } | { chat: string; file: string };
 type Dependencies = {
   platform: NodeJS.Platform;
   disabled: () => boolean;
   shared: () => boolean;
-  open: () => Promise<DatabaseSync>;
+  open: () => DatabaseSync;
   command: (request: Request) => Promise<number>;
   attachments: string;
   receive: typeof inbound;
@@ -103,10 +105,11 @@ export function runMessages(request: Request): Promise<number> {
 
 const messagesDir = path.join(os.homedir(), 'Library', 'Messages');
 
-export async function openMessages(file = path.join(messagesDir, 'chat.db')): Promise<DatabaseSync> {
-  const { DatabaseSync } = await import('node:sqlite');
-  fs.accessSync(file, fs.constants.R_OK); // Keep the macOS permission error before SQLite can mask it as CANTOPEN.
-  return new DatabaseSync(file, { readOnly: true });
+export function openMessages(file = path.join(messagesDir, 'chat.db')): DatabaseSync {
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
+  // access(2) can succeed even when macOS denies open(2). Preserve EPERM before SQLite masks it as CANTOPEN.
+  fs.closeSync(fs.openSync(file, 'r'));
+  return new DatabaseSync(file, { readOnly: true, timeout: 250 });
 }
 
 function senderOf(raw: unknown): string | null {
@@ -122,17 +125,17 @@ function bodyText(body: Uint8Array | null): string {
   if (!body) return '';
   const data = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
   if (data[0] !== 4 || data.toString('ascii', 2, 13) !== 'streamtyped') return '';
-  const marker = Buffer.from('NSString\x01\x94\x84\x01+', 'latin1');
-  const start = data.indexOf(marker);
-  if (start < 0 || start > 128) return '';
-  let offset = start + marker.length;
+  // NSMutableAttributedString adds a class reference, shifting the NSString marker by one.
+  const marker = /NSString\x01[\x94\x95]\x84\x01\+/.exec(data.toString('latin1', 0, 128 + 13));
+  if (!marker) return '';
+  let offset = marker.index + marker[0].length;
   let size = data[offset++];
   if (size === 0x81 || size === 0x82) {
     const width = size === 0x81 ? 2 : 4;
     if (offset + width > data.length) return '';
     size = data.readUIntLE(offset, width);
     offset += width;
-  } else if (size >= 0x80 && size <= 0x92) return '';
+  } else if (size >= 0x80) return '';
   if (!size || offset + size > data.length) return '';
   try { return new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(offset, offset + size)); }
   catch { return ''; }
@@ -150,13 +153,14 @@ function messages(db: DatabaseSync, cursor: number, end: number, allow: string[]
     SELECT DISTINCT m.ROWID AS row, m.guid, c.guid AS chat, h.id AS sender,
       ${APPLE_EPOCH} + CASE WHEN m.date > 1000000000000 THEN m.date / 1000000.0 ELSE m.date * 1000 END AS at,
       substr(m.text, 1, 65536) AS text,
-      CASE WHEN m.text IS NULL AND length(m.attributedBody) <= 262144 THEN m.attributedBody END AS body
+      CASE WHEN coalesce(m.text, '') = '' AND length(m.attributedBody) <= 262144 THEN m.attributedBody END AS body
     FROM message m
     JOIN handle h ON h.ROWID = m.handle_id
     JOIN chat_message_join j ON j.message_id = m.ROWID
     JOIN chat c ON c.ROWID = j.chat_id
     WHERE m.ROWID > ? AND m.ROWID <= ? AND m.is_from_me = 0
-      AND m.service = 'iMessage' AND c.style = 45 AND c.guid = 'iMessage;-;' || h.id
+      AND m.service = 'iMessage' AND c.style = 45
+      AND c.guid COLLATE NOCASE IN ('iMessage;-;' || h.id, 'any;-;' || h.id)
       AND m.date > 0 AND coalesce(m.item_type, 0) = 0 AND coalesce(m.associated_message_type, 0) = 0
       ${filter}
     ORDER BY m.ROWID LIMIT ${PAGE}
@@ -199,7 +203,6 @@ export function createIMessage(d: Dependencies) {
   let generation = 0;
   let polling = false;
   let starting: Promise<void> | undefined;
-  let linkSince = 0;
   let linkUntil = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
   const late = new Set<string>();
@@ -296,12 +299,14 @@ export function createIMessage(d: Dependencies) {
       files.write(person, { cursor: row.row });
       return;
     }
-    const text = (row.text ?? bodyText(row.body)).replace(/\uFFFC/g, '').trim();
+    const text = (row.text || bodyText(row.body)).replace(/\uFFFC/g, '').trim();
     const isCode = /^TD-[0-9a-f]{8}$/i.test(text);
-    const joined = isCode && row.at >= linkSince && linkUntil > Date.now()
+    const joined = isCode && linkUntil > Date.now()
       && cfg.allow.length < MAX_ALLOWED && claimCode(ID, person, text);
     const cursor = row.row;
-    if (!joined && (!cfg.allow.includes(sender) || isCode || row.at < (cfg.added[sender] ?? 0))) {
+    // The sender's clock can lag. Exclude rows already present at approval and older history synced later.
+    const beforeApproval = cursor <= (cfg.afterRow[sender] ?? 0) || row.at < (cfg.added[sender] ?? 0);
+    if (!joined && (!cfg.allow.includes(sender) || isCode || beforeApproval)) {
       files.write(person, { cursor });
       return;
     }
@@ -329,7 +334,7 @@ export function createIMessage(d: Dependencies) {
     polling = true;
     let db: DatabaseSync | undefined;
     try {
-      db = await d.open();
+      db = d.open();
       if (!current()) return;
       const cfg = files.read(null);
       const end = lastRow(db);
@@ -390,7 +395,7 @@ export function createIMessage(d: Dependencies) {
       pause(automationProblem(code));
       return;
     }
-    if (!cfg.enabled || baseline < cfg.cursor) files.write(null, { enabled: true, cursor: baseline, reply: null });
+    if (!cfg.enabled || baseline < cfg.cursor) files.write(null, { enabled: true, cursor: baseline, afterRow: {}, reply: null });
     resume();
   }
 
@@ -405,7 +410,6 @@ export function createIMessage(d: Dependencies) {
       check(person);
       if (!ready) throw new Error(ownWords(person, issue ?? 'Turn on iMessage first.'));
       if (files.read(person).allow.length >= MAX_ALLOWED) throw new Error(ownWords(person, 'Remove an allowed iMessage address before linking another.'));
-      linkSince = Date.now();
       const code = linkCode(person, ID);
       linkUntil = code.until;
       return { ...status(person), ...code };
@@ -418,8 +422,18 @@ export function createIMessage(d: Dependencies) {
       const allow = [...new Set(ids.map(senderOf))];
       if (allow.some((id) => !id)) throw new Error(ownWords(person, 'Enter an iMessage phone number or Apple Account email address.'));
       const list = allow as string[];
-      const added = Object.fromEntries(list.map((id) => [id, cfg.allow.includes(id) ? (cfg.added[id] ?? 0) : Date.now()]));
-      files.write(person, { allow: list, added, reply: cfg.reply && list.includes(cfg.reply.sender) ? cfg.reply : null });
+      let baseline = 0;
+      // Only relax the timestamp cutoff with a local row boundary. Never reopen Messages while paused.
+      if (ready && list.some((id) => !cfg.allow.includes(id))) {
+        try {
+          const db = d.open();
+          try { baseline = lastRow(db); } finally { db.close(); }
+        } catch (e) { throw new Error(ownWords(person, diskProblem(e))); }
+      }
+      const since = Date.now() - (ready ? CLOCK_SKEW : 0);
+      const added = Object.fromEntries(list.map((id) => [id, cfg.allow.includes(id) ? (cfg.added[id] ?? 0) : since]));
+      const afterRow = Object.fromEntries(list.map((id) => [id, cfg.allow.includes(id) ? (cfg.afterRow[id] ?? 0) : baseline]));
+      files.write(person, { allow: list, added, afterRow, reply: cfg.reply && list.includes(cfg.reply.sender) ? cfg.reply : null });
       cancelLink(); // Settings drops the displayed code when saving who may write.
       return status(person);
     },

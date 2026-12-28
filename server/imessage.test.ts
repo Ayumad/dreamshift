@@ -43,7 +43,8 @@ function fixture(o: Partial<Options> = {}) {
     CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
     INSERT INTO handle VALUES ('${ADA}'), ('${BO}');
     INSERT INTO chat VALUES ('iMessage;-;${ADA}', 45), ('iMessage;-;${BO}', 45), ('iMessage;+;group', 43), ('SMS;-;${ADA}', 45),
-      ('iMessage;-;${ADA}', 43), ('iMessage;+;${ADA}', 45);
+      ('iMessage;-;${ADA}', 43), ('iMessage;+;${ADA}', 45),
+      ('any;-;Bo@Example.com', 45), ('IMESSAGE;-;BO@EXAMPLE.COM', 45), ('any;+;${BO}', 45), ('any;-;${BO}', 43);
   `);
   db.close();
 
@@ -64,7 +65,7 @@ function fixture(o: Partial<Options> = {}) {
   }
   const options: Options = {
     platform: 'darwin', autoPoll: false, attachments, disabled: () => false, shared: () => false,
-    async open() {
+    open() {
       state.opens++;
       if (state.openError) throw Object.assign(new Error(state.openError), { code: state.openError });
       return openMessages(file);
@@ -136,6 +137,19 @@ test('concurrent setup shares one prompt and a failed process launch on restart 
   assert.equal(restarted.api.status(null).state, 'error');
 });
 
+test('an OS denial opening chat.db reports Full Disk Access before Automation', async (t) => {
+  const f = fixture();
+  const open = fs.openSync;
+  t.mock.method(fs, 'openSync', (...args: Parameters<typeof open>) => {
+    if (args[0] === f.file && args[1] === 'r') throw Object.assign(new Error('Operation not permitted'), { code: 'EPERM' });
+    return open(...args);
+  });
+  const status = await f.api.setup(null);
+  assert.equal(status.state, 'error');
+  assert.match(status.error!, /grant Full Disk Access/);
+  assert.deepEqual(f.sent, []);
+});
+
 test('a server that becomes shared during setup cannot ask for Automation', async () => {
   let shared = false;
   const f = fixture({ shared: () => shared });
@@ -195,7 +209,7 @@ test('a fresh direct link code allows only its sender, is consumed once, and nev
   await f.poll();
   assert.deepEqual(f.api.status(null).allow, []);
   assert.equal(f.received.length, 0);
-  f.add({ text: code });
+  f.add({ text: code, at: Date.now() - 3000 });
   f.add({ text: code, sender: 2 });
   f.add({ text: '1' });
   await f.poll();
@@ -267,6 +281,72 @@ test('polling maps only allowed incoming direct iMessages and remembers GUIDs ac
   assert.equal(f.received.length, 2);
 });
 
+test('manual approval tolerates clock skew only for new rows and keeps other senders queued across restart', async (t) => {
+  const f = fixture();
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  await f.api.setup(null);
+  f.api.allow(null, [ADA]);
+  const at = now - 3000;
+  f.add({ text: 'already allowed', at });
+  f.add({ text: 'before approval', sender: 2, at });
+  f.api.allow(null, [ADA, BO]);
+  f.add({ text: 'after approval', sender: 2, at });
+  f.add({ text: 'old synced message', sender: 2, at: at - 60_000 });
+  const restarted = createIMessage(f.options);
+  await restarted.start();
+  await restarted.poll();
+  assert.deepEqual(f.received.map((m) => m.text), ['already allowed', 'after approval']);
+});
+
+test('a failed approval snapshot cannot add a sender, and revocation never needs disk permission', async () => {
+  const f = fixture();
+  await f.api.setup(null);
+  f.api.allow(null, [ADA]);
+  f.state.openError = 'EPERM';
+  assert.throws(() => f.api.allow(null, [ADA, BO]), /grant Full Disk Access/);
+  assert.deepEqual(f.api.status(null).allow, [ADA]);
+  const opens = f.state.opens;
+  assert.deepEqual(f.api.allow(null, []).allow, []);
+  assert.equal(f.state.opens, opens);
+  await f.poll();
+  assert.equal(f.api.status(null).state, 'error');
+  f.api.allow(null, [BO]);
+  assert.equal(f.state.opens, opens + 1);
+});
+
+test('direct chat GUIDs match the handle case-insensitively and are used verbatim for replies', async () => {
+  const f = fixture();
+  await f.api.setup(null);
+  f.api.allow(null, [ADA, BO]);
+  f.add({ chat: 7, text: 'wrong sender' });
+  f.add({ sender: 2, chat: 7, service: 'SMS' });
+  f.add({ sender: 2, chat: 9, text: 'group GUID' });
+  f.add({ sender: 2, chat: 10, text: 'group style' });
+  for (const [chat, guid] of [[7, 'any;-;Bo@Example.com'], [8, 'IMESSAGE;-;BO@EXAMPLE.COM']] as const) {
+    f.add({ sender: 2, chat, text: guid });
+    await f.poll();
+    await f.channel.send(null, { parts: ['reply'], media: [] });
+    assert.deepEqual(f.sent.at(-1), { chat: guid, text: 'reply' });
+  }
+  assert.deepEqual(f.received.map((m) => m.text), ['any;-;Bo@Example.com', 'IMESSAGE;-;BO@EXAMPLE.COM']);
+});
+
+test('empty or null text falls back to a mutable attributed string, rejecting invalid length tags', async () => {
+  const f = fixture();
+  await f.api.setup(null);
+  f.api.allow(null, [ADA]);
+  // NSArchiver.archivedData(withRootObject: NSMutableAttributedString(string: "Mutable 🍏 example"))
+  const body = Buffer.from('040b73747265616d747970656481e803840140848484194e534d757461626c6541747472696275746564537472696e67008484124e5341747472696275746564537472696e67008484084e534f626a6563740085928484840f4e534d757461626c65537472696e67018484084e53537472696e67019584012b144d757461626c6520f09f8d8f206578616d706c6586840269490112928484840c4e5344696374696f6e6172790095840169008686', 'hex');
+  f.add({ text: '', body });
+  f.add({ text: null, body });
+  f.add({ text: 'plain', body });
+  const prefix = body.subarray(0, body.indexOf('Mutable 🍏 example') - 1);
+  for (const tag of [0x93, 0xff]) f.add({ text: null, body: Buffer.concat([prefix, Buffer.from([tag]), Buffer.alloc(255, 65)]) });
+  await f.poll();
+  assert.deepEqual(f.received.map((m) => m.text), ['Mutable 🍏 example', 'Mutable 🍏 example', 'plain']);
+});
+
 test('a read-only reader sees committed WAL rows and requires setup after the database shrinks across restart', async (t) => {
   const f = fixture();
   const writer = new DatabaseSync(f.file);
@@ -276,8 +356,11 @@ test('a read-only reader sees committed WAL rows and requires setup after the da
   f.api.allow(null, [ADA]);
   f.add();
   assert.ok(fs.statSync(f.file + '-wal').size > 0);
-  const reader = await f.options.open();
-  try { assert.throws(() => reader.exec('DELETE FROM message'), /readonly/); }
+  const reader = f.options.open();
+  try {
+    assert.equal(reader.prepare('PRAGMA busy_timeout').get()?.timeout, 250);
+    assert.throws(() => reader.exec('DELETE FROM message'), /readonly/);
+  }
   finally { reader.close(); }
   await f.poll();
   assert.equal(f.received.length, 1);
